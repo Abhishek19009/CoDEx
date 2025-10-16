@@ -10,6 +10,12 @@
 <p></p>
 
 </h2>
+<center>
+📄 <a href="https://arxiv.org/pdf/2504.19737">Paper</a>&emsp;
+🔗 <a href="https://sites.google.com/view/codexearthvision/home">Webpage</a>&emsp;
+</center>
+
+<p></p>
 </div>
 
 This work was presented at :sparkles:**EarthVision CVPR Workshop 2025**:sparkles: and is an extension of [**Satellite Image Time Series Semantic Change Detection: Novel Architecture and Analysis of Domain Shift**](https://github.com/ElliotVincent/SitsSCD) [1].
