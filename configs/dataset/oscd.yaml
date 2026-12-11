@@ -1,0 +1,67 @@
+name: OSCD
+global_batch_size: 8
+num_areas: 14
+num_channels: 3
+num_classes: 2
+ignore_index: null
+class_names: ["no_change", "change"]
+transforms: null
+
+all_dataset:
+  _partial_: true
+  _target_: data.oscd.OSCDDataset
+  path: ${data_dir}/OSCD/
+  split: train
+  domain_shift: false
+  img_size: 75
+  true_size: 600
+  num_channels: ${dataset.num_channels}
+  num_classes: ${dataset.num_classes}
+
+train_dataset:
+  _partial_: true
+  _target_: data.oscd.OSCDDataset
+  path: ${data_dir}/OSCD/
+  split: train
+  domain_shift: false
+  img_size: 75
+  true_size: 600
+  num_channels: ${dataset.num_channels}
+  num_classes: ${dataset.num_classes}
+
+train_dataset_infer:
+  _partial_: true
+  _target_: data.oscd.OSCDDataset
+  path: ${data_dir}/OSCD/
+  split: train
+  domain_shift: true
+  img_size: 75
+  true_size: 600
+  num_channels: ${dataset.num_channels}
+  num_classes: ${dataset.num_classes}
+
+val_dataset_domain_shift:
+  _partial_: true
+  _target_: data.oscd.OSCDDataset
+  path: ${data_dir}/OSCD/
+  split: test
+  domain_shift: true
+  img_size: 75
+  true_size: 600
+  num_channels: ${dataset.num_channels}
+  num_classes: ${dataset.num_classes}
+
+val_dataset_no_domain_shift: null
+
+test_dataset_domain_shift:
+  _partial_: true
+  _target_: data.oscd.OSCDDataset
+  path: ${data_dir}/OSCD/
+  split: test
+  domain_shift: true
+  img_size: 75
+  true_size: 600
+  num_channels: ${dataset.num_channels}
+  num_classes: ${dataset.num_classes}
+
+test_dataset_no_domain_shift: null

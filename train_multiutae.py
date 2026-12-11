@@ -3,7 +3,7 @@ from os.path import isfile, join
 from shutil import copyfile
 
 import hydra 
-from hydra.utils import instantiate
+from hydra.utils import get_class, instantiate
 from lightning_fabric.utilities.rank_zero import _get_rank
 from omegaconf import OmegaConf
 from pytorch_lightning.callbacks import LearningRateMonitor
@@ -35,12 +35,22 @@ def wandb_init(cfg):
 
 def load_model(cfg, dict_config, wandb_id, callbacks):
     directory = Path(cfg.checkpoints.dirpath)
+    model_cls = (
+        get_class(cfg.model.lightning_module)
+        if "lightning_module" in cfg.model and cfg.model.lightning_module is not None
+        else SitsScdModel
+    )
     print("Pretrained and directory", cfg.pretrained_ckpt_filename, directory)
     if (directory / Path("last.ckpt")).exists():
         ckpt_path = directory / Path("last.ckpt")
         logger = instantiate(cfg.logger, id=wandb_id, resume="allow")
-        model = SitsScdModel.load_from_checkpoint(ckpt_path, cfg=cfg.model)
+        model = model_cls.load_from_checkpoint(ckpt_path, cfg=cfg.model)
         print(f"Loading from checkpoint ... {ckpt_path}")
+    elif cfg.mode in ("val", "test") and cfg.pretrained_ckpt_filename and isfile(cfg.pretrained_ckpt_filename):
+        ckpt_path = Path(cfg.pretrained_ckpt_filename)
+        logger = instantiate(cfg.logger, id=wandb_id, resume="allow")
+        model = model_cls.load_from_checkpoint(ckpt_path, cfg=cfg.model)
+        print(f"Loading from pretrained checkpoint ... {ckpt_path}")
     else:
         ckpt_path = None
         logger = instantiate(cfg.logger, id=wandb_id, resume="allow")
@@ -49,7 +59,7 @@ def load_model(cfg, dict_config, wandb_id, callbacks):
             "dataset": dict_config["dataset"]
         }
         logger._wandb_init.update({"config": log_dict})
-        model = SitsScdModel(cfg.model)
+        model = model_cls(cfg.model)
         print(f"No checkpoint loaded, starting training from scratch.")
 
 
@@ -77,17 +87,15 @@ def callback_init(cfg):
     cfg.checkpoints["monitor"] = monitor + "_out"
     cfg.checkpoints["filename"] = filename + "_out"
     checkpoint_callback_out = instantiate(cfg.checkpoints)
-    cfg.checkpoints["monitor"] = monitor + "_in"
-    cfg.checkpoints["filename"] = filename + "_in"
-    checkpoint_callback_in = instantiate(cfg.checkpoints)
+    callbacks = [checkpoint_callback_out]
+    if cfg.get("monitor_in_domain", True):
+        cfg.checkpoints["monitor"] = monitor + "_in"
+        cfg.checkpoints["filename"] = filename + "_in"
+        checkpoint_callback_in = instantiate(cfg.checkpoints)
+        callbacks.append(checkpoint_callback_in)
     progress_bar = instantiate(cfg.progress_bar)
     lr_monitor = LearningRateMonitor()
-    callbacks = [
-        checkpoint_callback_out,
-        checkpoint_callback_in,
-        progress_bar,
-        lr_monitor,
-    ]
+    callbacks.extend([progress_bar, lr_monitor])
 
     return callbacks
 

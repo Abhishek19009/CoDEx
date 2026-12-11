@@ -260,7 +260,7 @@ class SitsScdModel(L.LightningModule):
     def test_step(self, batch, batch_idx, dataloader_idx):
         pred = self.model(batch)
         pred["pred"] = torch.argmax(pred["logits"], dim=2)
-        self.val_metrics[self.domain_dict[dataloader_idx]].update(
+        self.test_metrics[self.domain_dict[dataloader_idx]].update(
             pred["pred"], batch["gt"]
         )
 
@@ -360,8 +360,8 @@ class SitsScdModel_d3g(L.LightningModule):
                 on_epoch=True
             )
 
-        # Log all_coord_weights as a heatmap in W&B
-        if batch_idx % 100 == 0:  # Log every 100 steps (adjust as needed)
+        # Log all_coord_weights as a heatmap if the network defines an affinity matrix
+        if batch_idx % 100 == 0 and hasattr(self.model, "all_coord_weights"):
             self.log_coord_weights(batch_idx)
 
         # for name, param in self.model.named_parameters():
@@ -404,7 +404,7 @@ class SitsScdModel_d3g(L.LightningModule):
         )
         self.log("val/loss", loss, sync_dist=True, on_step=False, on_epoch=True)
 
-        if batch_idx % 100 == 0:  # Log every 100 steps (adjust as needed)
+        if batch_idx % 100 == 0 and hasattr(self.model, "all_coord_weights"):
             self.log_coord_weights(batch_idx)
 
         
@@ -425,7 +425,7 @@ class SitsScdModel_d3g(L.LightningModule):
     def test_step(self, batch, batch_idx, dataloader_idx):
         pred = self.model(batch)
         pred["pred"] = torch.argmax(pred["out_logits_s"], dim=2)
-        self.val_metrics[self.domain_dict[dataloader_idx]].update(
+        self.test_metrics[self.domain_dict[dataloader_idx]].update(
             pred["pred"], batch["gt"]
         )
 
@@ -458,7 +458,7 @@ class SitsScdModel_d3g(L.LightningModule):
                     "params": [
                         p
                         for n, p in self.model.named_parameters()
-                        if n in parameters_names_wd
+                        if n in parameters_names_wd and "all_coord_weights" not in n
                     ],
                     "weight_decay": self.cfg.optimizer.optim.weight_decay,
                 },
@@ -466,17 +466,22 @@ class SitsScdModel_d3g(L.LightningModule):
                     "params": [
                         p
                         for n, p in self.model.named_parameters()
-                        if n not in parameters_names_wd
+                        if n not in parameters_names_wd and "all_coord_weights" not in n
                     ],
                     "weight_decay": 0.0,
                 },
-
-                {  
-                    "params": [p for n, p in self.model.named_parameters() if "all_coord_weights" in n],
-                    "weight_decay": 0.0,  # Ensure NO weight decay
-                    "lr": 1e-2  # Boost learning rate for faster updates
-                }
             ]
+            affinity_params = [
+                p for n, p in self.model.named_parameters() if "all_coord_weights" in n
+            ]
+            if affinity_params:
+                optimizer_grouped_parameters.append(
+                    {
+                        "params": affinity_params,
+                        "weight_decay": 0.0,
+                        "lr": 1e-2,
+                    }
+                )
             optimizer = instantiate(
                 self.cfg.optimizer.optim, optimizer_grouped_parameters
             )
@@ -620,3 +625,329 @@ def get_parameter_names(model, forbidden_layer_types):
     # Add model specific parameters (defined with nn.Parameter) since they are not in any child.
     result += list(model._parameters.keys())
     return result
+
+
+def _configure_optimizer_with_optional_affinity(model, cfg):
+    trainable_named_params = [
+        (n, p) for n, p in model.named_parameters() if p.requires_grad
+    ]
+    affinity_lr = cfg.get("affinity_lr", None)
+
+    if cfg.optimizer.exclude_ln_and_biases_from_weight_decay:
+        parameters_names_wd = set(get_parameter_names(model, [nn.LayerNorm]))
+        parameters_names_wd = {
+            name for name in parameters_names_wd if "bias" not in name
+        }
+        groups = [
+            {
+                "params": [
+                    p
+                    for n, p in trainable_named_params
+                    if n in parameters_names_wd and "all_coord_weights" not in n
+                ],
+                "weight_decay": cfg.optimizer.optim.weight_decay,
+            },
+            {
+                "params": [
+                    p
+                    for n, p in trainable_named_params
+                    if n not in parameters_names_wd and "all_coord_weights" not in n
+                ],
+                "weight_decay": 0.0,
+            },
+        ]
+        affinity_params = [
+            p for n, p in trainable_named_params if "all_coord_weights" in n
+        ]
+        if affinity_params:
+            aff_group = {"params": affinity_params, "weight_decay": 0.0}
+            if affinity_lr is not None:
+                aff_group["lr"] = affinity_lr
+            groups.append(aff_group)
+        groups = [g for g in groups if len(g["params"]) > 0]
+        optimizer = instantiate(cfg.optimizer.optim, groups)
+    elif affinity_lr is not None:
+        base_params = [
+            p for n, p in trainable_named_params if "all_coord_weights" not in n
+        ]
+        affinity_params = [
+            p for n, p in trainable_named_params if "all_coord_weights" in n
+        ]
+        groups = []
+        if base_params:
+            groups.append({"params": base_params})
+        if affinity_params:
+            groups.append({"params": affinity_params, "weight_decay": 0.0, "lr": affinity_lr})
+        optimizer = instantiate(cfg.optimizer.optim, groups)
+    else:
+        optimizer = instantiate(
+            cfg.optimizer.optim, [p for _, p in trainable_named_params]
+        )
+
+    scheduler = instantiate(cfg.lr_scheduler)(optimizer)
+    return [optimizer], [{"scheduler": scheduler, "interval": "step"}]
+
+
+def _compute_oracle_preds(logits_heads, gt, task, ignore_index=None):
+    """
+    Compute per-sample Domain Oracle predictions by choosing, for each sample in the
+    batch, the expert head with highest accuracy against ground truth.
+    """
+    if task == "classification":
+        # logits_heads: (D, B, K), gt: (B,)
+        head_preds = torch.argmax(logits_heads, dim=-1)  # (D, B)
+        matches = (head_preds == gt.unsqueeze(0)).float()  # (D, B)
+        best_expert = torch.argmax(matches, dim=0)         # (B,)
+        batch_idx = torch.arange(gt.shape[0], device=gt.device)
+        return head_preds[best_expert, batch_idx]          # (B,)
+
+    # change_detection / segmentation: logits_heads (D, B, T, K, H, W), gt (B, T, H, W)
+    head_preds = torch.argmax(logits_heads, dim=3)         # (D, B, T, H, W)
+    correct = (head_preds == gt.unsqueeze(0)).float()      # (D, B, T, H, W)
+    if ignore_index is not None:
+        valid = (gt != ignore_index).float().unsqueeze(0)
+        acc = (correct * valid).sum(dim=(2, 3, 4)) / (valid.sum(dim=(2, 3, 4)) + 1e-6)
+    else:
+        acc = correct.mean(dim=(2, 3, 4))                  # (D, B)
+    best_expert = torch.argmax(acc, dim=0)                 # (B,)
+    batch_idx = torch.arange(gt.shape[0], device=gt.device)
+    return head_preds[best_expert, batch_idx]              # (B, T, H, W)
+
+
+class MultiDomainTaskModel(L.LightningModule):
+    """
+    LightningModule for Stage 1 CoDEx and D3G on:
+      - FMoW (`task="classification"`): 2D logits `(B, 62)`
+      - OSCD-3 ch. (`task="change_detection"`): 5D change logits `(B, 1, 2, H, W)`
+    Evaluates out-of-domain validation/test sets and logs Domain Oracle metrics.
+    """
+
+    def __init__(self, cfg):
+        super().__init__()
+        self.cfg = cfg
+        self.task = cfg.get("task", "classification")
+        self.pred_dim = 1 if self.task == "classification" else 2
+        self.model = instantiate(cfg.network.instance)
+        self.loss = instantiate(cfg.loss.instance)
+        self.ignore_index = self.loss.ignore_index
+        self.val_metric = instantiate(cfg.val_metrics)
+        self.test_metric = instantiate(cfg.test_metrics)
+        self.val_oracle_metric = instantiate(cfg.val_metrics)
+        self.test_oracle_metric = instantiate(cfg.test_metrics)
+
+    def training_step(self, batch, batch_idx):
+        pred = self.model(batch)
+        loss = self.loss(pred, batch, average=True)
+        for metric_name, metric_value in loss.items():
+            self.log(
+                f"train/{metric_name}",
+                metric_value,
+                sync_dist=True,
+                on_step=True,
+                on_epoch=True,
+            )
+        return loss
+
+    @torch.no_grad()
+    def validation_step(self, batch, batch_idx, dataloader_idx=0):
+        pred = self.model(batch)
+        logits_key = "out_logits_s" if "out_logits_s" in pred else "logits"
+        preds = torch.argmax(pred[logits_key], dim=self.pred_dim)
+        loss = self.loss(pred, batch, average=True)["loss"]
+
+        self.val_metric.update(preds, batch["gt"])
+        if "logits" in pred and pred["logits"].dim() == pred[logits_key].dim() + 1:
+            oracle_preds = _compute_oracle_preds(
+                pred["logits"], batch["gt"], self.task, self.ignore_index
+            )
+            self.val_oracle_metric.update(oracle_preds, batch["gt"])
+
+        self.log("val/loss", loss, sync_dist=True, on_step=False, on_epoch=True)
+
+    def on_validation_epoch_end(self):
+        metrics = self.val_metric.compute()
+        for metric_name, metric_value in metrics.items():
+            self.log(
+                f"val/{metric_name}_out",
+                metric_value,
+                sync_dist=True,
+                on_step=False,
+                on_epoch=True,
+            )
+        oracle_metrics = self.val_oracle_metric.compute()
+        for metric_name, metric_value in oracle_metrics.items():
+            self.log(
+                f"val/oracle_{metric_name}_out",
+                metric_value,
+                sync_dist=True,
+                on_step=False,
+                on_epoch=True,
+            )
+
+    @torch.no_grad()
+    def test_step(self, batch, batch_idx, dataloader_idx=0):
+        pred = self.model(batch)
+        logits_key = "out_logits_s" if "out_logits_s" in pred else "logits"
+        preds = torch.argmax(pred[logits_key], dim=self.pred_dim)
+
+        self.test_metric.update(preds, batch["gt"])
+        if "logits" in pred and pred["logits"].dim() == pred[logits_key].dim() + 1:
+            oracle_preds = _compute_oracle_preds(
+                pred["logits"], batch["gt"], self.task, self.ignore_index
+            )
+            self.test_oracle_metric.update(oracle_preds, batch["gt"])
+
+    def on_test_epoch_end(self):
+        metrics = self.test_metric.compute()
+        for metric_name, metric_value in metrics.items():
+            self.log(
+                f"test/{metric_name}_out",
+                metric_value,
+                sync_dist=True,
+                on_step=False,
+                on_epoch=True,
+            )
+        oracle_metrics = self.test_oracle_metric.compute()
+        for metric_name, metric_value in oracle_metrics.items():
+            self.log(
+                f"test/oracle_{metric_name}_out",
+                metric_value,
+                sync_dist=True,
+                on_step=False,
+                on_epoch=True,
+            )
+
+    def configure_optimizers(self):
+        return _configure_optimizer_with_optional_affinity(self.model, self.cfg)
+
+    def lr_scheduler_step(self, scheduler, metric):
+        scheduler.step(self.global_step)
+
+
+class MultiDomainHeadSelectorModel(L.LightningModule):
+    """
+    LightningModule for Stage 2 CoDEx Domain Expert Selection on:
+      - FMoW (`task="classification"`): binary 0/1 accuracy targets per expert (Eq. 3)
+      - OSCD-3 ch. (`task="change_detection"`): pixel-wise OA targets per expert (Eq. 3)
+    Supervises h^select with L_acc + L_mix (Eqs. 3-4) while keeping Stage 1 frozen.
+    """
+
+    def __init__(self, cfg):
+        super().__init__()
+        self.cfg = cfg
+        self.task = cfg.get("task", "classification")
+        self.pred_dim = 1 if self.task == "classification" else 2
+        self.model = instantiate(cfg.network.instance)
+        self.loss = instantiate(cfg.loss.instance)
+        self.ignore_index = self.loss.ignore_index
+        self.val_metric = instantiate(cfg.val_metrics)
+        self.test_metric = instantiate(cfg.test_metrics)
+        self.val_oracle_metric = instantiate(cfg.val_metrics)
+        self.test_oracle_metric = instantiate(cfg.test_metrics)
+
+    @torch.no_grad()
+    def _compute_expert_accuracy_targets(self, logits_heads, gt):
+        if self.task == "classification":
+            # logits_heads: (D, B, K), gt: (B,) -> binary 0/1 accuracy (B, D)
+            head_preds = torch.argmax(logits_heads, dim=-1)  # (D, B)
+            acc = (head_preds == gt.unsqueeze(0)).float().transpose(0, 1)  # (B, D)
+            return acc
+
+        # change_detection / segmentation: logits_heads (D, B, T, K, H, W), gt (B, T, H, W)
+        head_preds = torch.argmax(logits_heads, dim=3)  # (D, B, T, H, W)
+        correct = (head_preds == gt.unsqueeze(0)).float()
+        if self.ignore_index is not None:
+            valid = (gt != self.ignore_index).float().unsqueeze(0)
+            denom = valid.sum(dim=(2, 3, 4)).clamp(min=1.0)
+            acc = (correct * valid).sum(dim=(2, 3, 4)) / denom  # (D, B)
+        else:
+            acc = correct.mean(dim=(2, 3, 4))  # (D, B)
+        return acc.transpose(0, 1)  # (B, D)
+
+    def training_step(self, batch, batch_idx):
+        pred = self.model(batch)
+        batch["acc_perf"] = self._compute_expert_accuracy_targets(
+            pred["logits_heads"], batch["gt"]
+        )
+        loss = self.loss(pred, batch, average=True)
+        for metric_name, metric_value in loss.items():
+            self.log(
+                f"train/{metric_name}",
+                metric_value,
+                sync_dist=True,
+                on_step=True,
+                on_epoch=True,
+            )
+        return loss
+
+    @torch.no_grad()
+    def validation_step(self, batch, batch_idx, dataloader_idx=0):
+        pred = self.model(batch)
+        batch["acc_perf"] = self._compute_expert_accuracy_targets(
+            pred["logits_heads"], batch["gt"]
+        )
+        loss = self.loss(pred, batch, average=True)["loss"]
+        preds = torch.argmax(pred["logits"], dim=self.pred_dim)
+        oracle_preds = _compute_oracle_preds(
+            pred["logits_heads"], batch["gt"], self.task, self.ignore_index
+        )
+
+        self.val_metric.update(preds, batch["gt"])
+        self.val_oracle_metric.update(oracle_preds, batch["gt"])
+        self.log("val/loss", loss, sync_dist=True, on_step=False, on_epoch=True)
+
+    def on_validation_epoch_end(self):
+        metrics = self.val_metric.compute()
+        for metric_name, metric_value in metrics.items():
+            self.log(
+                f"val/{metric_name}_out",
+                metric_value,
+                sync_dist=True,
+                on_step=False,
+                on_epoch=True,
+            )
+        oracle_metrics = self.val_oracle_metric.compute()
+        for metric_name, metric_value in oracle_metrics.items():
+            self.log(
+                f"val/oracle_{metric_name}_out",
+                metric_value,
+                sync_dist=True,
+                on_step=False,
+                on_epoch=True,
+            )
+
+    @torch.no_grad()
+    def test_step(self, batch, batch_idx, dataloader_idx=0):
+        pred = self.model(batch)
+        preds = torch.argmax(pred["logits"], dim=self.pred_dim)
+        oracle_preds = _compute_oracle_preds(
+            pred["logits_heads"], batch["gt"], self.task, self.ignore_index
+        )
+        self.test_metric.update(preds, batch["gt"])
+        self.test_oracle_metric.update(oracle_preds, batch["gt"])
+
+    def on_test_epoch_end(self):
+        metrics = self.test_metric.compute()
+        for metric_name, metric_value in metrics.items():
+            self.log(
+                f"test/{metric_name}_out",
+                metric_value,
+                sync_dist=True,
+                on_step=False,
+                on_epoch=True,
+            )
+        oracle_metrics = self.test_oracle_metric.compute()
+        for metric_name, metric_value in oracle_metrics.items():
+            self.log(
+                f"test/oracle_{metric_name}_out",
+                metric_value,
+                sync_dist=True,
+                on_step=False,
+                on_epoch=True,
+            )
+
+    def configure_optimizers(self):
+        return _configure_optimizer_with_optional_affinity(self.model, self.cfg)
+
+    def lr_scheduler_step(self, scheduler, metric):
+        scheduler.step(self.global_step)

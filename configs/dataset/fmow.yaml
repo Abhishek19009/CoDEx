@@ -1,0 +1,62 @@
+name: FMoW
+global_batch_size: 32
+num_areas: 100
+num_channels: 3
+num_classes: 62
+ignore_index: null
+class_names: null
+transforms: null
+
+all_dataset:
+  _partial_: true
+  _target_: data.fmow.FMoWDataset
+  path: ${data_dir}/fmow/
+  split: all
+  img_size: 224
+  num_channels: ${dataset.num_channels}
+  num_classes: ${dataset.num_classes}
+  num_train_domains: ${dataset.num_areas}
+
+train_dataset:
+  _partial_: true
+  _target_: data.fmow.FMoWDataset
+  path: ${data_dir}/fmow/
+  split: train
+  img_size: 224
+  num_channels: ${dataset.num_channels}
+  num_classes: ${dataset.num_classes}
+  num_train_domains: ${dataset.num_areas}
+
+train_dataset_infer:
+  _partial_: true
+  _target_: data.fmow.FMoWDataset
+  path: ${data_dir}/fmow/
+  split: train
+  img_size: 224
+  num_channels: ${dataset.num_channels}
+  num_classes: ${dataset.num_classes}
+  num_train_domains: ${dataset.num_areas}
+
+val_dataset_domain_shift:
+  _partial_: true
+  _target_: data.fmow.FMoWDataset
+  path: ${data_dir}/fmow/
+  split: val
+  img_size: 224
+  num_channels: ${dataset.num_channels}
+  num_classes: ${dataset.num_classes}
+  num_train_domains: ${dataset.num_areas}
+
+val_dataset_no_domain_shift: null
+
+test_dataset_domain_shift:
+  _partial_: true
+  _target_: data.fmow.FMoWDataset
+  path: ${data_dir}/fmow/
+  split: test
+  img_size: 224
+  num_channels: ${dataset.num_channels}
+  num_classes: ${dataset.num_classes}
+  num_train_domains: ${dataset.num_areas}
+
+test_dataset_no_domain_shift: null

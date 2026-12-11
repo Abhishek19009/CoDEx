@@ -4,6 +4,7 @@ Inspired by U-TAE Implementation (Vivien Sainte Fare Garnot (github/VSainteuf))
 """
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 
 class TemporallySharedBlock(nn.Module):
@@ -244,6 +245,8 @@ class UpConvBlock(nn.Module):
         out = self.up(input)
         _, _, cs, hs, ws = skip.size()
         skip = skip.view(bs * seq_len, cs, hs, ws)
+        if out.shape[-2:] != (hs, ws):
+            out = F.interpolate(out, size=(hs, ws), mode="bilinear", align_corners=False)
         out = torch.cat([out, self.skip_conv(skip)], dim=1)
         out = self.conv1(out)
         out = out + self.conv2(out)

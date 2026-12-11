@@ -5,6 +5,7 @@ num_channels: 3
 num_classes: 2
 ignore_index: 2
 class_names: ["not building", "building"]
+transforms: null
 
 
 all_dataset:

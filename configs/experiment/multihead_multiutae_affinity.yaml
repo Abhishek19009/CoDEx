@@ -2,6 +2,7 @@
 
 model:
   name: MultiHead_MultiUTAE_Learned
+  lightning_module: models.module.SitsScdModel_d3g
   network:
     instance:
       _target_: models.networks.multiutae_multihead_affinity.MultiUTAE

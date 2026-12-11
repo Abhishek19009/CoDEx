@@ -1,0 +1,60 @@
+# @package _global_
+
+defaults:
+  - /model/loss/focald3g
+
+model:
+  name: CoDEx_OSCD
+  lightning_module: models.module.MultiDomainTaskModel
+  task: change_detection
+  affinity_lr: 1e-2
+  network:
+    instance:
+      _target_: models.networks.multiutae_oscd.MultiUTAEOSCDCoDEx
+      input_dim: ${dataset.num_channels}
+      num_classes: ${dataset.num_classes}
+      num_domains: ${dataset.num_areas}
+      return_all_heads: ${return_all_heads}
+      in_features: 64
+      seq_length: 2
+      str_conv_k: 4
+      str_conv_s: 2
+      str_conv_p: 1
+      agg_mode: "att_group"
+      encoder_norm: "group"
+      n_head: 16
+      d_k: 4
+      pad_value: null
+      padding_mode: "reflect"
+      T: 1000
+      offset: 0
+  loss:
+    instance:
+      cons_lambda: 1.0
+  val_metrics:
+    _target_: metrics.cd_metrics.ChangeDetectionMetric
+    num_classes: ${dataset.num_classes}
+    class_names: ${dataset.class_names}
+    ignore_index: ${dataset.ignore_index}
+  test_metrics:
+    _target_: metrics.cd_metrics.ChangeDetectionMetric
+    num_classes: ${dataset.num_classes}
+    class_names: ${dataset.class_names}
+    ignore_index: ${dataset.ignore_index}
+
+datamodule:
+  _target_: data.oscd.OSCDDataModule
+
+checkpoints:
+  filename: "best_f1_ckpt"
+  monitor: val/f1
+
+monitor_in_domain: False
+
+trainer:
+  max_epochs: 200
+  check_val_every_n_epoch: 10
+  strategy: auto
+
+use_baseline_pretrained: False
+experiment_name: ${dataset.name}_${model.name}

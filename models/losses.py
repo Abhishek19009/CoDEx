@@ -11,7 +11,7 @@ from metrics.scd_metrics_multihead import SCDMetric
 import math
 
 class FocalLoss(nn.Module):
-    def __init__(self, gamma=0, cons_lambda=0.5, alpha=None, size_average=True, ignore_index=None):
+    def __init__(self, gamma=0, cons_lambda=1.0, hs_lambda=1.0, alpha=None, size_average=True, ignore_index=None):
         super(FocalLoss, self).__init__()
         self.gamma = gamma
         self.alpha = alpha
@@ -22,18 +22,8 @@ class FocalLoss(nn.Module):
             self.alpha = torch.tensor(alpha)
         self.size_average = size_average
 
-    def forward(self, x, y):
-        """
-        Args:
-            x: dict that contains "logits": torch.Tensor BxTxKxHxW
-            y: dict that contains "gt": torch.Tensor BxTxHxW
-        Returns:
-            torch.Tensor: Focal loss between x and y: torch.Tensor([B])
-        """
-        prediction = x["logits"]
-        target = y["gt"]
-        
-        if prediction.dim() > 2:
+    def _compute_focal(self, prediction, target):
+        if prediction.dim() == 5:
             prediction = prediction.contiguous().view(
                 prediction.size(0) * prediction.size(1), prediction.size(2), -1
             )  # B,T,K,H,W => B*T,K,H*W
@@ -41,23 +31,32 @@ class FocalLoss(nn.Module):
             prediction = prediction.contiguous().view(
                 -1, prediction.size(2)
             )  # N,H*W,K => N*H*W,K
-        target = target.contiguous().flatten()
+        elif prediction.dim() == 4:
+            prediction = prediction.permute(0, 2, 3, 1).contiguous().view(-1, prediction.size(1))
+        elif prediction.dim() > 2:
+            prediction = prediction.contiguous().view(-1, prediction.size(-1))
+
+        target = target.contiguous().flatten().long()
 
         if self.ignore_index is not None:
-            prediction = prediction[target != self.ignore_index]
-            target = target[target != self.ignore_index]
+            valid = target != self.ignore_index
+            prediction = prediction[valid]
+            target = target[valid]
+
+        if target.numel() == 0:
+            return prediction.sum() * 0.0
 
         target = target[:, None]
         logpt = F.log_softmax(prediction, dim=-1)
         logpt = logpt.gather(1, target)
         logpt = logpt.view(-1)
-        pt = Variable(logpt.data.exp())
+        pt = logpt.detach().exp()
 
         if self.alpha is not None:
             if self.alpha.type() != prediction.data.type():
                 self.alpha = self.alpha.type_as(prediction.data)
             at = self.alpha.gather(0, target.data.view(-1))
-            logpt = logpt * Variable(at)
+            logpt = logpt * at
 
         loss = -1 * (1 - pt) ** self.gamma * logpt
         if self.size_average:
@@ -65,143 +64,72 @@ class FocalLoss(nn.Module):
         else:
             return loss.sum()
 
+    def forward(self, x, y):
+        """
+        Args:
+            x: dict that contains "logits": torch.Tensor (B, T, K, H, W) or (B, K)
+            y: dict that contains "gt": torch.Tensor (B, T, H, W) or (B,)
+        Returns:
+            torch.Tensor: Focal loss between x and y
+        """
+        return self._compute_focal(x["logits"], y["gt"])
 
 
-class FocalLosswME(nn.Module):
-    def __init__(self, gamma=0, cons_lambda=0.5, alpha=None, hs_lamdba=0.9, size_average=True, ignore_index=None):
-        super(FocalLosswME, self).__init__()
-        self.gamma = gamma
-        self.alpha = alpha
-        self.hs_lambda = hs_lamdba
-        self.ignore_index = ignore_index
-        if isinstance(alpha, (float, int)):
-            self.alpha = torch.tensor([alpha, 1 - alpha])
-        if isinstance(alpha, list):
-            self.alpha = torch.tensor(alpha)
-        self.size_average = size_average
+class FocalLosswME(FocalLoss):
+    def __init__(self, gamma=0, cons_lambda=1.0, hs_lambda=1.0, hs_lamdba=None, alpha=None, size_average=True, ignore_index=None):
+        super(FocalLosswME, self).__init__(
+            gamma=gamma,
+            cons_lambda=cons_lambda,
+            hs_lambda=hs_lambda,
+            alpha=alpha,
+            size_average=size_average,
+            ignore_index=ignore_index,
+        )
+        # Preserve backwards compatibility with historical `hs_lamdba` typo
+        self.hs_lambda = hs_lamdba if hs_lamdba is not None else hs_lambda
         self.hs_criterion = nn.L1Loss()
 
-
     def forward(self, x, y):
         """
         Args:
-            x: dict that contains "logits": torch.Tensor BxTxKxHxW
-            y: dict that contains "gt": torch.Tensor BxTxHxW
-        Returns:
-            torch.Tensor: Focal loss between x and y: torch.Tensor([B])
+            x: dict containing "logits" ((B,T,K,H,W) or (B,K)) and "hs_logits" (B, D)
+            y: dict containing "gt" and "acc_perf" (B, D)
         """
-        # hs logits
         hs_logits = x["hs_logits"]
-        acc_perf = y['acc_perf']
-        miou_perf = y['miou_perf']
+        acc_perf = y["acc_perf"].to(dtype=hs_logits.dtype, device=hs_logits.device)
 
         hs_loss = self.hs_criterion(hs_logits, acc_perf)
+        mix_loss = self._compute_focal(x["logits"], y["gt"])
 
-        # pmoh logits
-        prediction = x["logits"]
-        target = y["gt"]
+        return hs_loss + self.hs_lambda * mix_loss
 
-        if prediction.dim() > 2:
-            prediction = prediction.contiguous().view(
-                prediction.size(0) * prediction.size(1), prediction.size(2), -1
-            )  # B,T,K,H,W => B*T,K,H*W
-            prediction = prediction.transpose(1, 2)  # N,K,H*W => N,H*W,K
-            prediction = prediction.contiguous().view(
-                -1, prediction.size(2)
-            )  # N,H*W,K => N*H*W,K
-        target = target.contiguous().flatten()
 
-        if self.ignore_index is not None:
-            prediction = prediction[target != self.ignore_index]
-            target = target[target != self.ignore_index]
-
-        target = target[:, None]
-        logpt = F.log_softmax(prediction, dim=-1)
-        logpt = logpt.gather(1, target)
-        logpt = logpt.view(-1)
-        pt = Variable(logpt.data.exp())
-
-        if self.alpha is not None:
-            if self.alpha.type() != prediction.data.type():
-                self.alpha = self.alpha.type_as(prediction.data)
-            at = self.alpha.gather(0, target.data.view(-1))
-            logpt = logpt * Variable(at)
-
-        loss = -1 * (1 - pt) ** self.gamma * logpt
-
-        loss = hs_loss + self.hs_lambda * loss
-        
-        if self.size_average:
-            return loss.mean()
-        else:
-            return loss.sum()
-        
-
-class FocalLossd3g(nn.Module):
-    def __init__(self, gamma=0, cons_lambda=0.5, alpha=None, size_average=True, ignore_index=None):
-        super(FocalLossd3g, self).__init__()
-        self.gamma = gamma
-        self.alpha = alpha
-        self.ignore_index = ignore_index
-        if isinstance(alpha, (float, int)):
-            self.alpha = torch.tensor([alpha, 1 - alpha])
-        if isinstance(alpha, list):
-            self.alpha = torch.tensor(alpha)
-        self.size_average = size_average
+class FocalLossd3g(FocalLoss):
+    def __init__(self, gamma=0, cons_lambda=1.0, hs_lambda=1.0, alpha=None, size_average=True, ignore_index=None):
+        super(FocalLossd3g, self).__init__(
+            gamma=gamma,
+            cons_lambda=cons_lambda,
+            hs_lambda=hs_lambda,
+            alpha=alpha,
+            size_average=size_average,
+            ignore_index=ignore_index,
+        )
         self.cons_lambda = cons_lambda
 
     def forward(self, x, y):
         """
         Args:
-            x: dict that contains "logits": torch.Tensor BxTxKxHxW
-            y: dict that contains "gt": torch.Tensor BxTxHxW
-        Returns:
-            torch.Tensor: Focal loss between x and y: torch.Tensor([B])
+            x: dict containing "out_logits_s" and optionally "out_logits_c"
+            y: dict containing "gt"
         """
         out_logits_s = x["out_logits_s"]
-        out_logits_c = x["out_logits_c"]
-        losses = []
+        out_logits_c = x.get("out_logits_c", None)
 
-        for prediction in [out_logits_s, out_logits_c]:
-            target = y["gt"]
-            if prediction.dim() > 2:
-                prediction = prediction.contiguous().view(
-                    prediction.size(0) * prediction.size(1), prediction.size(2), -1
-                )  # B,T,K,H,W => B*T,K,H*W
-                prediction = prediction.transpose(1, 2)  # N,K,H*W => N,H*W,K
-                prediction = prediction.contiguous().view(
-                    -1, prediction.size(2)
-                )  # N,H*W,K => N*H*W,K
-            target = target.contiguous().flatten()
-
-            if self.ignore_index is not None:
-                prediction = prediction[target != self.ignore_index]
-                target = target[target != self.ignore_index]
-
-            target = target[:, None]
-            logpt = F.log_softmax(prediction, dim=-1)
-            logpt = logpt.gather(1, target)
-            logpt = logpt.view(-1)
-            pt = Variable(logpt.data.exp())
-
-            if self.alpha is not None:
-                if self.alpha.type() != prediction.data.type():
-                    self.alpha = self.alpha.type_as(prediction.data)
-                at = self.alpha.gather(0, target.data.view(-1))
-                logpt = logpt * Variable(at)
-
-            loss = -1 * (1 - pt) ** self.gamma * logpt
-            if self.size_average:
-                loss = loss.mean()
-            else:
-                loss = loss.sum()
-
-            losses.append(loss)
-
-        # lamdba parameter set to 1.0
-        loss = losses[0] + self.cons_lambda * losses[1]
-
-        return loss
+        loss_s = self._compute_focal(out_logits_s, y["gt"])
+        if out_logits_c is None:
+            return loss_s
+        loss_c = self._compute_focal(out_logits_c, y["gt"])
+        return loss_s + self.cons_lambda * loss_c
 
 
 LOSSES = {
@@ -215,7 +143,7 @@ AVERAGE = {False: lambda x: x, True: lambda x: x.mean(dim=-1)}
 class Losses(nn.Module):
     """The Losses meta-object that can take a mix of losses."""
 
-    def __init__(self, mix={}, cons_lambda=1.0, ignore_index=None):
+    def __init__(self, mix={}, cons_lambda=1.0, hs_lambda=1.0, gamma=0, ignore_index=None):
         """Initializes the Losses object.
         Args:
             mix (dict): dictionary with keys "loss_name" and values weight
@@ -224,6 +152,8 @@ class Losses(nn.Module):
         assert len(mix)
         self.ignore_index = ignore_index
         self.cons_lambda = cons_lambda
+        self.hs_lambda = hs_lambda
+        self.gamma = gamma
         self.init_losses(mix)
 
     def init_losses(self, mix):
@@ -235,7 +165,15 @@ class Losses(nn.Module):
         for m, v in mix.items():
             m = m.lower()
             try:
-                self.loss[m] = (LOSSES[m](ignore_index=self.ignore_index, cons_lambda=self.cons_lambda), v)
+                self.loss[m] = (
+                    LOSSES[m](
+                        gamma=self.gamma,
+                        ignore_index=self.ignore_index,
+                        cons_lambda=self.cons_lambda,
+                        hs_lambda=self.hs_lambda,
+                    ),
+                    v,
+                )
             except KeyError:
                 raise KeyError(f"Loss {m} not found in {LOSSES.keys()}")
             

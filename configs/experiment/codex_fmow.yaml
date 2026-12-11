@@ -1,0 +1,60 @@
+# @package _global_
+
+defaults:
+  - /model/loss/focald3g
+
+model:
+  name: CoDEx_FMoW
+  lightning_module: models.module.MultiDomainTaskModel
+  task: classification
+  affinity_lr: 1e-2
+  network:
+    instance:
+      _target_: models.networks.multiutae_fmow.MultiUTAEFMoWCoDEx
+      input_dim: ${dataset.num_channels}
+      num_classes: ${dataset.num_classes}
+      num_domains: ${dataset.num_areas}
+      return_all_heads: ${return_all_heads}
+      in_features: 224
+      seq_length: 1
+      str_conv_k: 4
+      str_conv_s: 2
+      str_conv_p: 1
+      agg_mode: "att_group"
+      encoder_norm: "group"
+      n_head: 16
+      d_k: 4
+      pad_value: null
+      padding_mode: "reflect"
+      T: 1000
+      offset: 0
+  loss:
+    instance:
+      cons_lambda: 1.0
+  val_metrics:
+    _target_: metrics.classification_metrics.ClassificationMetric
+    num_classes: ${dataset.num_classes}
+    class_names: ${dataset.class_names}
+    ignore_index: ${dataset.ignore_index}
+  test_metrics:
+    _target_: metrics.classification_metrics.ClassificationMetric
+    num_classes: ${dataset.num_classes}
+    class_names: ${dataset.class_names}
+    ignore_index: ${dataset.ignore_index}
+
+datamodule:
+  _target_: data.fmow.FMoWDataModule
+
+checkpoints:
+  filename: "best_acc_ckpt"
+  monitor: val/acc
+
+monitor_in_domain: False
+
+trainer:
+  max_epochs: 100
+  check_val_every_n_epoch: 5
+  strategy: auto
+
+use_baseline_pretrained: False
+experiment_name: ${dataset.name}_${model.name}

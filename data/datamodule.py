@@ -27,6 +27,7 @@ class ImageDataModule_Muds(L.LightningDataModule):
         num_workers,
         num_nodes=1,
         num_devices=1,
+        transforms=None,
     ):
         super().__init__()
         self._builders = {

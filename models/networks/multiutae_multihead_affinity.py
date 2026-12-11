@@ -392,7 +392,7 @@ class MultiUTAE(nn.Module):
             
             
             for sits_idx, domain_i in enumerate(domains):
-                coord_weight = self.all_coord_weights[sits_idx]
+                coord_weight = self.all_coord_weights[domain_i]
                 mask = torch.zeros_like(coord_weight, dtype=torch.bool)
                 mask[domain_i] = True
                 coord_weight = masked_softmax(coord_weight, mask)
